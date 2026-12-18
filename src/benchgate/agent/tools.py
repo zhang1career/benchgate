@@ -794,6 +794,37 @@ TOOLS: dict[str, dict[str, Any]] = {
             "required": ["design_dir"],
         },
     },
+    "lab_mic_capture": {
+        "description": (
+            "Record microphone PCM via role mic (relative dBFS); store mic_pcm + mic_spectrum session"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "design_dir": {"type": "string"},
+                "role": {"type": "string", "description": "Default mic"},
+                "instrument": {"type": "string"},
+                "duration_s": {"type": "number", "description": "Capture length in seconds (default 2)"},
+                "sample_rate_hz": {"type": "number"},
+                "component_ref": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "notes": {"type": "string"},
+            },
+            "required": ["design_dir"],
+        },
+    },
+    "lab_mic_analyze": {
+        "description": "Recompute FFT / dBFS metrics from a stored mic_pcm channel",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "design_dir": {"type": "string"},
+                "session_id": {"type": "string", "description": "Session id"},
+                "pcm_channel": {"type": "string", "description": "Default mic_pcm"},
+            },
+            "required": ["design_dir", "session_id"],
+        },
+    },
     "watch_loop": {
         "description": (
             "Continuous watch: poll KiCad + blocks.yaml; on change run pipeline → mapping → sim → gate"

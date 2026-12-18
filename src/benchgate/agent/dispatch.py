@@ -389,8 +389,35 @@ def _dispatch(name: str, args: dict[str, Any]) -> Any:
         p = _paths_for_design(args["design_dir"], args)
         bench = _open_bench(p, args)
         store = LabDataStore(p.captured)
-        with LabSession(bench) as session:
+        with LabSession(bench, scope_only=True) as session:
+            if args.get("timebase_s") is not None:
+                session.config.timebase_s = float(args["timebase_s"])
+            else:
+                cap_def = bench.capture or {}
+                if cap_def.get("timebase_s") is not None:
+                    session.config.timebase_s = float(cap_def["timebase_s"])
             channel = int(args.get("channel", session.config.scope_channel))
+            cap_def = bench.capture or {}
+            if args.get("channel_vdiv") is not None:
+                session.config.channel_vdiv = float(args["channel_vdiv"])
+            elif cap_def.get("channel_vdiv") is not None:
+                session.config.channel_vdiv = float(cap_def["channel_vdiv"])
+            if args.get("channel_offset_v") is not None:
+                session.config.channel_offset_v = float(args["channel_offset_v"])
+            else:
+                offs_map = cap_def.get("channel_offsets_v") or {}
+                if channel in offs_map:
+                    session.config.channel_offset_v = float(offs_map[channel])
+                elif cap_def.get("channel_offset_v") is not None:
+                    session.config.channel_offset_v = float(cap_def["channel_offset_v"])
+            if args.get("scope_trigger_edge"):
+                session.config.scope_trigger_edge = True
+            elif cap_def.get("scope_trigger_edge"):
+                session.config.scope_trigger_edge = bool(cap_def["scope_trigger_edge"])
+            if args.get("trigger_level_v") is not None:
+                session.config.trigger_level_v = float(args["trigger_level_v"])
+            elif cap_def.get("trigger_level_v") is not None:
+                session.config.trigger_level_v = float(cap_def["trigger_level_v"])
             wf = session.capture_step_response(channel)
             meta = store.write_session(
                 component_ref=args.get("component_ref"),
@@ -400,13 +427,32 @@ def _dispatch(name: str, args: dict[str, Any]) -> Any:
                 instruments=session.provenance(),
                 tags=args.get("tags"),
             )
-        return {
+        result = {
             "session_id": meta.session_id,
             "channel": wf.channel,
             "samples": len(wf),
             "sample_rate_hz": wf.sample_rate_hz,
             "path": str((meta.path or p.captured) / "scope_ch1.npz"),
         }
+        if wf.scaling:
+            for key in (
+                "yinc",
+                "yorg",
+                "yref",
+                "scale_vdiv",
+                "offset_v",
+                "probe",
+                "capture_source",
+                "visa_backend",
+            ):
+                if key in wf.scaling:
+                    result[key] = wf.scaling[key]
+        if len(wf):
+            volts = wf.voltage_v
+            result["vmin"] = float(volts.min())
+            result["vmax"] = float(volts.max())
+            result["vmean"] = float(volts.mean())
+        return result
 
     if name == "lab_sa_sweep":
         from benchgate.instruments.types import ScanConfig
@@ -565,6 +611,12 @@ def _dispatch(name: str, args: dict[str, Any]) -> Any:
             "path": str((meta.path or p.captured) / f"sa_{param.value.lower()}.npz"),
             "metadata": spec.metadata,
         }
+
+    if name == "lab_mic_capture":
+        return _lab_mic_capture(args)
+
+    if name == "lab_mic_analyze":
+        return _lab_mic_analyze(args)
 
     if name == "lab_query_sessions":
         p = _paths_for_design(args["design_dir"], args)
@@ -1780,3 +1832,57 @@ def _lab_thermal_watch(args: dict[str, Any]) -> dict[str, Any]:
             break
         time.sleep(max(interval_s, 0.0))
     return {"iterations": i, "runs": runs}
+
+
+def _lab_mic_capture(args: dict[str, Any]) -> dict[str, Any]:
+    from benchgate.mic.capture import capture_mic_session
+
+    p = _paths_for_design(args["design_dir"], args)
+    bench = _open_bench(p, args)
+    store = LabDataStore(p.captured)
+    bands = args.get("bands_hz")
+    return capture_mic_session(
+        bench,
+        store,
+        role=str(args.get("role", "mic")),
+        instrument=args.get("instrument"),
+        duration_s=float(args.get("duration_s", 2.0)),
+        sample_rate_hz=args.get("sample_rate_hz"),
+        bands_hz=bands,
+        design=str(p.design),
+        component_ref=args.get("component_ref"),
+        tags=args.get("tags"),
+        notes=str(args.get("notes") or ""),
+    )
+
+
+def _lab_mic_analyze(args: dict[str, Any]) -> dict[str, Any]:
+    import json
+
+    from benchgate.lab.store import CHANNEL_KINDS
+    from benchgate.mic.analysis import analyze_recording
+
+    p = _paths_for_design(args["design_dir"], args)
+    store = LabDataStore(p.captured)
+    session_id = args.get("session_id") or args.get("session")
+    if not session_id:
+        raise ValueError("lab_mic_analyze requires session_id")
+    meta = store.get_session(str(session_id))
+    pcm_ch = args.get("pcm_channel", "mic_pcm")
+    ch = meta.channel(pcm_ch)
+    if ch is None or ch.kind != "audio":
+        raise KeyError(f"session {session_id!r} has no audio channel {pcm_ch!r}")
+    rec = CHANNEL_KINDS["audio"].load(meta.path, ch, meta)
+    bands = args.get("bands_hz")
+    spec, derived = analyze_recording(rec, bands_hz=bands)
+    assert meta.path is not None
+    CHANNEL_KINDS["audio_spectrum"].write(meta.path, "mic_spectrum", spec)
+    (meta.path / "derived.json").write_text(json.dumps(derived, indent=2), encoding="utf-8")
+    meta_dict = meta.to_dict()
+    meta_dict["derived"] = {k: float(v) for k, v in derived.items() if isinstance(v, (int, float))}
+    import yaml
+
+    (meta.path / "session.yaml").write_text(
+        yaml.safe_dump(meta_dict, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    return {"session_id": session_id, "derived": derived}

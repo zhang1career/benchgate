@@ -20,6 +20,8 @@ from __future__ import annotations
 from typing import Protocol, runtime_checkable
 
 from .types import (
+    AudioRecordConfig,
+    AudioRecording,
     CalStandard,
     Frame2D,
     Frame2DSeries,
@@ -163,6 +165,14 @@ class RadiometricSensor(Protocol):
         ...
 
 
+@runtime_checkable
+class AudioRecorder(Protocol):
+    """Captures microphone PCM for relative SPL / spectrum work (not a sound-level meter)."""
+
+    def record(self, config: AudioRecordConfig | None = None) -> AudioRecording:
+        ...
+
+
 # Logical role -> required capability. Used by the registry to validate bindings.
 ROLE_CAPABILITY: dict[str, type] = {
     "scope": Oscilloscope,
@@ -173,4 +183,5 @@ ROLE_CAPABILITY: dict[str, type] = {
     "rfgen": RFSource,
     "vna": VectorAnalyzer,
     "thermal": FrameSource,
+    "mic": AudioRecorder,
 }

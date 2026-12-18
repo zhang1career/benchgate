@@ -18,12 +18,18 @@ from __future__ import annotations
 import time
 from datetime import datetime, timezone
 
-from ..base import Instrument, run_with_retry
-from ..errors import DecodeError, TimeoutInstrumentError
+from ..base import Instrument
+from ..errors import DecodeError, InstrumentConnectionError, TimeoutInstrumentError
 from ..hid_ch9325 import DEFAULT_BAUD, Ch9325HidTransport
 from ..types import InstrumentInfo, QuantityKind, Reading, RetryPolicy
 
 DRIVER_NAME = "uni_t_ut372"
+
+# macOS resets CH9325 about once per second; one successful read is usually
+# close, wait, enumerate, open, program baud, collect one frame — repeat until
+# a frame decodes or the session budget is exhausted.
+MAC_SESSIONS = 15
+SESSION_GAP_S = 1.0
 
 PACKET_LEN = 27
 EOL = b"\r\n"
@@ -190,8 +196,8 @@ class UT372Tach(Instrument):
         )
 
     def connect(self) -> None:
-        if not self._t.is_open:
-            self._t.open()
+        # macOS CH9325: opening belongs to each session inside read(), not bench.select().
+        return
 
     def disconnect(self) -> None:
         self._t.close()
@@ -200,7 +206,6 @@ class UT372Tach(Instrument):
         """Assemble and decode one LCD frame within a single timeout budget."""
         deadline = time.monotonic() + self._timeout_s
         acc = bytearray()
-        generation = getattr(self._t, "generation", 0)
         while time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
             piece = self._t.read_until(
@@ -208,9 +213,6 @@ class UT372Tach(Instrument):
                 max_bytes=PACKET_LEN + 8,
                 timeout_s=remaining,
             )
-            if getattr(self._t, "generation", 0) != generation:
-                generation = self._t.generation
-                acc.clear()
             if piece:
                 acc.extend(piece)
             parsed = self._frame_from_buffer(acc)
@@ -242,11 +244,19 @@ class UT372Tach(Instrument):
             end = idx + len(EOL)
 
     def read(self) -> Reading:
-        parsed = run_with_retry(
-            self.retry,
-            self._read_packet,
-            op="ut372.read",
-        )
+        last: Exception | None = None
+        for _ in range(MAC_SESSIONS):
+            try:
+                self.disconnect()
+                self._t.open()
+                parsed = self._read_packet()
+                break
+            except (DecodeError, InstrumentConnectionError, TimeoutInstrumentError) as exc:
+                last = exc
+                time.sleep(SESSION_GAP_S)
+        else:
+            assert last is not None
+            raise last
         flags = {k: bool(parsed.get(k)) for k in _FLAG_KEYS}
         value = parsed["val"]
         return Reading(

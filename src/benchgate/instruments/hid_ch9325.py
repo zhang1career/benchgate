@@ -59,7 +59,6 @@ MAX_PAYLOAD = 7
 DEFAULT_BAUD = 2400
 DEFAULT_DATA_BITS = 8
 DUMMY_ADDRESSES = frozenset({"/dev/null", "COM0", "none"})
-REATTACH_TIMEOUT_S = 2.0
 
 
 class HidDevice(Protocol):
@@ -414,7 +413,6 @@ class Ch9325HidTransport:
         self._dev: HidDevice | None = None
         self._path: bytes | None = None
         self._buf = bytearray()
-        self.generation = 0
 
     @property
     def is_open(self) -> bool:
@@ -431,18 +429,7 @@ class Ch9325HidTransport:
         if self.address.strip() in DUMMY_ADDRESSES:
             raise InstrumentConnectionError(f"Refusing to open dummy address {self.address!r}")
         self._backend = self._backend or _open_hid_backend(exclusive=self.exclusive)
-        last: Exception | None = None
-        for delay in (0.0, 0.6, 1.2, 2.0):
-            if delay:
-                time.sleep(delay)
-            try:
-                self._dev = self._open_device(self._backend)
-                last = None
-                break
-            except InstrumentConnectionError as exc:
-                last = exc
-        if self._dev is None:
-            raise last or InstrumentConnectionError("HID open failed")
+        self._dev = self._open_device_once(self._backend)
         if self.program_baud:
             self._configure()
 
@@ -510,48 +497,14 @@ class Ch9325HidTransport:
         try:
             self._dev.send_feature_report(report)
         except InstrumentConnectionError:
-            # Fails while macOS is already retrying a dead IN pipe; the next
-            # enumeration gets a fresh attempt in _reattach().
             pass
         time.sleep(0.05)
 
-    def _open_device(self, backend) -> HidDevice:
+    def _open_device_once(self, backend) -> HidDevice:
         path = self._resolve_path(backend)
         dev = backend.open_path(path)
         self._path = path
         return dev
-
-    def _reattach(self) -> None:
-        old = self._path
-        try:
-            self._dev.close()
-        except Exception:
-            pass
-        self._dev = None
-        # A partial frame from the previous enumeration must not be spliced
-        # onto the next one.
-        self._buf.clear()
-        path = self._fresh_path(old, REATTACH_TIMEOUT_S)
-        if path is None:
-            raise InstrumentConnectionError("CH9325 HID device disappeared and did not re-enumerate")
-        self._dev = self._backend.open_path(path)
-        self._path = path
-        self.generation += 1
-        if self.program_baud:
-            self._configure()
-
-    def _fresh_path(self, old: bytes | None, timeout_s: float) -> bytes | None:
-        vid, pid, _ = parse_ch9325_address(self.address)
-        pairs = ((vid, pid),) if vid is not None and pid is not None else KNOWN_VID_PIDS
-        deadline = time.monotonic() + timeout_s
-        while True:
-            for v, p in pairs:
-                for row in self._backend.enumerate(v, p):
-                    if row["path"] and row["path"] != old:
-                        return row["path"]
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(0.005)
 
     def _resolve_path(self, backend) -> bytes:
         vid, pid, path = parse_ch9325_address(self.address)
@@ -588,10 +541,7 @@ class Ch9325HidTransport:
         try:
             raw = self._dev.read(HID_REPORT_LEN, timeout_ms)
         except InstrumentConnectionError:
-            if self._injected is not None or self._backend is None:
-                raise
-            self._reattach()
-            return b""
+            raise
         if not raw:
             return b""
         return unwrap_ch9325_report(raw)

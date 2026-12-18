@@ -35,6 +35,7 @@ from .drivers.tinysa import TinySA
 from .drivers.umeko_dec_h import UmekoDecH
 from .drivers.uni_t_ut61e import UT61EDmm
 from .drivers.uni_t_ut372 import UT372Tach
+from .drivers.mic_audio import MicAudio
 
 _LOG = logging.getLogger(__name__)
 
@@ -46,6 +47,7 @@ DRIVER_REGISTRY: dict[str, type[Instrument]] = {
     "htool_sa8": HtoolSA8,
     "tinysa": TinySA,
     "umeko_dec_h": UmekoDecH,
+    "mic_audio": MicAudio,
 }
 
 

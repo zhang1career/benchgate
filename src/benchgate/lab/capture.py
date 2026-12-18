@@ -48,6 +48,11 @@ class LabConfig:
     dmm_readings: int = 5
     dmm_settle_s: float = 0.2
     sample_count: int = 10_000
+    timebase_s: float | None = None
+    channel_vdiv: float | None = None
+    channel_offset_v: float | None = None
+    scope_trigger_edge: bool = False
+    trigger_level_v: float = 8.0
 
     @classmethod
     def from_capture_dict(cls, data: dict[str, Any]) -> "LabConfig":
@@ -55,12 +60,27 @@ class LabConfig:
         return cls(**{k: v for k, v in (data or {}).items() if k in known})
 
 
+def _waveform_empty(wf: Waveform) -> bool:
+    """Rigol reports an unfinished acquire as 0 points and YINC 9.9E37."""
+    if len(wf) == 0:
+        return True
+    yinc = (wf.scaling or {}).get("yinc")
+    return yinc is not None and yinc >= 1e30
+
+
 class LabSession:
     """Open the role-bound instruments for a bench acquisition."""
 
-    def __init__(self, bench: Bench, config: LabConfig | None = None) -> None:
+    def __init__(
+        self,
+        bench: Bench,
+        config: LabConfig | None = None,
+        *,
+        scope_only: bool = False,
+    ) -> None:
         self.bench = bench
         self.config = config or LabConfig.from_capture_dict(bench.capture)
+        self.scope_only = scope_only
         self._scope: Instrument | None = None
         self._dmm: Instrument | None = None
         self._awg: Instrument | None = None
@@ -69,8 +89,9 @@ class LabSession:
     def __enter__(self) -> "LabSession":
         # Scope is required; dmm/awg are optional.
         self._scope = self._open("scope", required=True)
-        self._dmm = self._open("dmm", required=False)
-        self._awg = self._open("awg", required=False)
+        if not self.scope_only:
+            self._dmm = self._open("dmm", required=False)
+            self._awg = self._open("awg", required=False)
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -99,26 +120,67 @@ class LabSession:
         channel = channel or self.config.scope_channel
 
         if hasattr(scope, "enable_channel"):
-            scope.enable_channel(channel)  # type: ignore[attr-defined]
+            for ch_on in (1, 2, 3):
+                scope.enable_channel(ch_on, enabled=True)  # type: ignore[attr-defined]
+        if self.config.timebase_s and hasattr(scope, "set_timebase"):
+            scope.set_timebase(self.config.timebase_s)  # type: ignore[attr-defined]
+        if self.config.channel_vdiv is not None and hasattr(scope, "configure_channel"):
+            scope.configure_channel(  # type: ignore[attr-defined]
+                channel,
+                vdiv=self.config.channel_vdiv,
+                offset_v=self.config.channel_offset_v,
+            )
         if self.config.scope_auto_setup:
             scope.auto_setup()
 
-        slope = TriggerSlope.RISING if self.config.rising else TriggerSlope.FALLING
-        scope.configure_trigger(
-            TriggerConfig(source_channel=channel, slope=slope, level_v=self.config.trigger_level_v)
-        )
-
         awg: DigitalStimulus | None = self._awg  # type: ignore[assignment]
         if awg is not None:
+            slope = TriggerSlope.RISING if self.config.rising else TriggerSlope.FALLING
+            scope.configure_trigger(
+                TriggerConfig(source_channel=channel, slope=slope, level_v=self.config.trigger_level_v)
+            )
             awg.set_level(self.config.awg_channel, high=self.config.idle_high)
             time.sleep(self.config.edge_settle_s)
             scope.single_capture()
             awg.step_edge(self.config.awg_channel, rising=self.config.rising)
+            wf = scope.capture_waveform(channel)
         else:
-            # No stimulus device: arm and rely on an external/manual edge.
-            scope.single_capture()
-
-        return scope.capture_waveform(channel)
+            if (
+                self.config.scope_trigger_edge
+                and hasattr(scope, "acquire_rising_edge")
+            ):
+                scope.acquire_rising_edge(  # type: ignore[attr-defined]
+                    channel,
+                    level_v=self.config.trigger_level_v,
+                )
+                wf = scope.capture_waveform(channel, skip_acquire=True)
+                if _waveform_empty(wf) and hasattr(scope, "acquire_rising_edge"):
+                    scope.acquire_rising_edge(  # type: ignore[attr-defined]
+                        channel,
+                        level_v=self.config.trigger_level_v,
+                        timeout_s=8.0,
+                    )
+                    wf = scope.capture_waveform(channel, skip_acquire=True)
+            elif hasattr(scope, "acquire_free_run"):
+                prep = getattr(scope, "_prepare_dc_channel", None)
+                if callable(prep):
+                    prep(channel)  # type: ignore[misc]
+                scope.acquire_free_run()  # type: ignore[attr-defined]
+                wf = scope.capture_waveform(channel, skip_acquire=True)  # type: ignore[call-arg]
+                if _waveform_empty(wf):
+                    if callable(prep):
+                        prep(channel)  # type: ignore[misc]
+                    scope.acquire_free_run()  # type: ignore[attr-defined]
+                    wf = scope.capture_waveform(channel, skip_acquire=True)  # type: ignore[call-arg]
+            else:
+                scope.single_capture()
+                wf = scope.capture_waveform(channel)
+        src = (wf.scaling or {}).get("capture_source")
+        if src and src != "wav":
+            raise RuntimeError(f"scope capture source {src!r}, expected 'wav'")
+        if _waveform_empty(wf):
+            raise RuntimeError("scope waveform empty after capture")
+        return wf
 
     def poll_dmm(self, n: int | None = None, settle_s: float | None = None) -> ScalarSeries | None:
         if self._dmm is None:

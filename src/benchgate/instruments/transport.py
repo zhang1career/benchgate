@@ -14,7 +14,10 @@ optional ``[lab]`` extra installed.
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import time
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .errors import (
@@ -79,6 +82,11 @@ class VisaTransport:
         self.write_termination = write_termination
         self._rm: Any = None
         self._res: Any = None
+        self._lock_fd: Any = None
+
+    def _visa_lock_path(self) -> Path:
+        digest = hashlib.sha256(self.address.encode()).hexdigest()[:20]
+        return Path("/tmp") / f"benchgate-visa-{digest}.lock"
 
     @property
     def is_open(self) -> bool:
@@ -86,11 +94,27 @@ class VisaTransport:
 
     def open(self) -> None:
         pyvisa = _require("pyvisa")
+
+        lock_path = self._visa_lock_path()
+        self._lock_fd = open(lock_path, "a", encoding="utf-8")
+        try:
+            fcntl.flock(self._lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            self._lock_fd.close()
+            self._lock_fd = None
+            backend = self.backend or "system"
+            raise InstrumentConnectionError(
+                f"VISA busy for {self.address} (backend={backend}); "
+                "another benchgate CLI or benchgate-mcp holds this scope — stop the other session"
+            ) from exc
         try:
             self._rm = pyvisa.ResourceManager(self.backend) if self.backend else pyvisa.ResourceManager()
             self._res = self._rm.open_resource(self.address)
         except Exception as exc:
-            raise InstrumentConnectionError(f"VISA open failed for {self.address}: {exc}") from exc
+            backend = self.backend or "system"
+            raise InstrumentConnectionError(
+                f"VISA open failed for {self.address} (backend={backend}): {exc}"
+            ) from exc
         self._res.timeout = self.timeout_ms
         self._res.read_termination = self.read_termination
         self._res.write_termination = self.write_termination
@@ -104,6 +128,16 @@ class VisaTransport:
                     pass
         self._res = None
         self._rm = None
+        if self._lock_fd is not None:
+            try:
+                fcntl.flock(self._lock_fd.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self._lock_fd.close()
+            except Exception:
+                pass
+            self._lock_fd = None
 
     def _wrap(self, exc: Exception) -> TransientInstrumentError:
         name = type(exc).__name__.lower()

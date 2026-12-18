@@ -20,6 +20,7 @@ class QuantityKind(str, Enum):
     TEMPERATURE = "temperature"
     RPM = "rpm"
     COUNT = "count"
+    AUDIO_LEVEL = "audio_level"
     UNKNOWN = "unknown"
 
 
@@ -164,6 +165,44 @@ class Spectrum:
 
     def __len__(self) -> int:
         return int(self.freq_hz.shape[0])
+
+
+@dataclass(frozen=True)
+class AudioRecording:
+    """PCM from a mic role instrument (linear float, dBFS = 20·log10|rms|).
+
+    ``samples`` are nominally in [-1, 1] as delivered by PortAudio; this is
+  not a calibrated sound-pressure level.
+    """
+
+    time_s: np.ndarray
+    samples: np.ndarray
+    sample_rate_hz: float
+    channel: int
+    timestamp: datetime
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __len__(self) -> int:
+        return int(self.samples.shape[0])
+
+
+@dataclass(frozen=True)
+class AudioSpectrum:
+    """Single-sided magnitude spectrum of an :class:`AudioRecording` (dBFS)."""
+
+    freq_hz: np.ndarray
+    magnitude_dbfs: np.ndarray
+    timestamp: datetime
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __len__(self) -> int:
+        return int(self.freq_hz.shape[0])
+
+
+@dataclass
+class AudioRecordConfig:
+    duration_s: float = 2.0
+    sample_rate_hz: float | None = None
 
 
 @dataclass

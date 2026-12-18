@@ -34,7 +34,16 @@ from typing import Any
 import numpy as np
 import yaml
 
-from benchgate.instruments.types import Frame2D, Frame2DSeries, QuantityKind, ScalarSeries, Spectrum, Waveform
+from benchgate.instruments.types import (
+    AudioRecording,
+    AudioSpectrum,
+    Frame2D,
+    Frame2DSeries,
+    QuantityKind,
+    ScalarSeries,
+    Spectrum,
+    Waveform,
+)
 
 _TS_FMT = "%Y%m%dT%H%M%SZ"
 
@@ -163,6 +172,7 @@ def _write_waveform(sdir: Path, name: str, wf: Waveform) -> ChannelMeta:
             "sample_rate_hz": wf.sample_rate_hz,
             "t0_utc": _iso(wf.timestamp),
             "n": len(wf),
+            "capture_source": (wf.scaling or {}).get("capture_source"),
         },
     )
 
@@ -333,10 +343,77 @@ def _load_scalar_series_kind(sdir: Path, ch: ChannelMeta, meta: SessionMeta) -> 
     raise NotImplementedError("scalar_series load goes through LabDataStore.load_scalar_series")
 
 
+def _write_audio(sdir: Path, name: str, rec: AudioRecording) -> ChannelMeta:
+    fname = f"{name}.npz"
+    np.savez_compressed(
+        sdir / fname,
+        time_s=rec.time_s,
+        samples=rec.samples,
+    )
+    extra = {
+        "sample_rate_hz": rec.sample_rate_hz,
+        "channel": rec.channel,
+        "t0_utc": _iso(rec.timestamp),
+        "n": len(rec),
+        **{k: v for k, v in rec.metadata.items() if isinstance(v, (str, int, float, bool))},
+    }
+    return ChannelMeta(name=name, kind="audio", path=fname, extra=extra)
+
+
+def _load_audio_kind(sdir: Path, ch: ChannelMeta, meta: SessionMeta) -> AudioRecording:
+    with np.load(sdir / ch.path, allow_pickle=False) as npz:
+        time_s = np.asarray(npz["time_s"], dtype=np.float64)
+        samples = np.asarray(npz["samples"], dtype=np.float32)
+    meta_skip = {"sample_rate_hz", "channel", "t0_utc", "n"}
+    md = {k: v for k, v in ch.extra.items() if k not in meta_skip}
+    return AudioRecording(
+        time_s=time_s,
+        samples=samples,
+        sample_rate_hz=float(ch.extra["sample_rate_hz"]),
+        channel=int(ch.extra.get("channel", 0)),
+        timestamp=_parse_iso(ch.extra.get("t0_utc", _iso(meta.captured_at))),
+        metadata=md,
+    )
+
+
+def _write_audio_spectrum(sdir: Path, name: str, spec: AudioSpectrum) -> ChannelMeta:
+    fname = f"{name}.npz"
+    np.savez_compressed(
+        sdir / fname,
+        freq_hz=spec.freq_hz,
+        magnitude_dbfs=spec.magnitude_dbfs,
+    )
+    return ChannelMeta(
+        name=name,
+        kind="audio_spectrum",
+        path=fname,
+        extra={
+            "t0_utc": _iso(spec.timestamp),
+            "n": len(spec),
+            **({k: v for k, v in spec.metadata.items() if isinstance(v, (str, int, float, bool))}),
+        },
+    )
+
+
+def _load_audio_spectrum_kind(sdir: Path, ch: ChannelMeta, meta: SessionMeta) -> AudioSpectrum:
+    with np.load(sdir / ch.path, allow_pickle=False) as npz:
+        freq = np.asarray(npz["freq_hz"], dtype=np.float64)
+        mag = np.asarray(npz["magnitude_dbfs"], dtype=np.float64)
+    extra = {k: v for k, v in ch.extra.items() if k not in ("t0_utc", "n")}
+    return AudioSpectrum(
+        freq_hz=freq,
+        magnitude_dbfs=mag,
+        timestamp=_parse_iso(ch.extra.get("t0_utc", _iso(meta.captured_at))),
+        metadata=extra,
+    )
+
+
 register_channel_kind(ChannelKind("waveform", _write_waveform, _load_waveform_kind))
 register_channel_kind(ChannelKind("spectrum", _write_spectrum, _load_spectrum_kind))
 register_channel_kind(ChannelKind("scalar_series", _write_scalar_series_kind, _load_scalar_series_kind))
 register_channel_kind(ChannelKind("frame2d", _write_frame2d, _load_frame2d_kind))
+register_channel_kind(ChannelKind("audio", _write_audio, _load_audio_kind))
+register_channel_kind(ChannelKind("audio_spectrum", _write_audio_spectrum, _load_audio_spectrum_kind))
 
 
 class LabDataStore:
@@ -538,6 +615,22 @@ class LabDataStore:
                 metadata=spec.metadata,
             )
         return spec
+
+    def load_audio(self, session_id: str, channel: str = "mic_pcm") -> AudioRecording:
+        meta = self.get_session(session_id)
+        ch = meta.channel(channel)
+        if ch is None or ch.kind != "audio":
+            raise KeyError(f"No audio channel {channel!r} in session {session_id!r}")
+        return CHANNEL_KINDS["audio"].load(meta.path, ch, meta)
+
+    def load_audio_spectrum(
+        self, session_id: str, channel: str = "mic_spectrum"
+    ) -> AudioSpectrum:
+        meta = self.get_session(session_id)
+        ch = meta.channel(channel)
+        if ch is None or ch.kind != "audio_spectrum":
+            raise KeyError(f"No audio_spectrum channel {channel!r} in session {session_id!r}")
+        return CHANNEL_KINDS["audio_spectrum"].load(meta.path, ch, meta)
 
     def load_frame2d(
         self,

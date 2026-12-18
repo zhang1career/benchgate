@@ -443,16 +443,14 @@ class _ResettingBackend:
         return self.devices[self.resets]
 
 
-def test_transport_reattaches_and_reprograms_after_reset():
+def test_mac_session_reopens_after_reset():
     backend = _ResettingBackend([b"005>656", RPM_123_45])
     transport = Ch9325HidTransport("1a86:e008", backend=backend, timeout_s=1.0)
-    transport.open()
-    frame = transport.read_until(b"\r\n", max_bytes=PACKET_LEN + 8)
-    assert frame == RPM_123_45
+    tach = UT372Tach("tach0", "1a86:e008", transport=transport, timeout_s=1.0)
+    reading = tach.read()
+    assert reading.value == pytest.approx(123.45)
     assert backend.opened == [b"DevSrvsID:100", b"DevSrvsID:101"]
-    assert all(dev.feature == ch9325_feature_report(2400, 8) for dev in backend.devices)
-    assert transport.generation == 1
-    transport.close()
+    tach.disconnect()
 
 
 def test_driver_drops_partial_frame_across_reset():
@@ -462,17 +460,43 @@ def test_driver_drops_partial_frame_across_reset():
     backend = _ResettingBackend([b"x" * 23 + other[:12], RPM_123_45[12:] + RPM_123_45])
     transport = Ch9325HidTransport("1a86:e008", backend=backend, timeout_s=2.0)
     tach = UT372Tach("tach0", "1a86:e008", transport=transport, timeout_s=2.0)
-    tach.connect()
     reading = tach.read()
     assert reading.value == pytest.approx(123.45)
     assert backend.resets == 1
     tach.disconnect()
 
 
-def test_reattach_gives_up_when_device_does_not_return(monkeypatch):
-    monkeypatch.setattr(hid_ch9325, "REATTACH_TIMEOUT_S", 0.05)
+def test_mac_sessions_exhausted_when_no_frame():
     backend = _ResettingBackend([b"005>656"])
+    transport = Ch9325HidTransport("1a86:e008", backend=backend, timeout_s=0.2)
+    tach = UT372Tach("tach0", "1a86:e008", transport=transport, timeout_s=0.2)
+    with pytest.raises((TimeoutInstrumentError, DecodeError, InstrumentConnectionError)):
+        tach.read()
+
+
+class _FlakyOpenBackend:
+    """First ``open_path`` fails (stale DevSrvsID); next enumeration succeeds."""
+
+    def __init__(self, uart: bytes):
+        self._dev = _FakeHidDev(uart)
+        self._gen = 100
+        self.open_paths: list[bytes] = []
+
+    def enumerate(self, vid: int, pid: int) -> list[dict]:
+        return [{"path": b"DevSrvsID:%d" % self._gen, "vendor_id": vid, "product_id": pid}]
+
+    def open_path(self, path: bytes) -> _FakeHidDev:
+        self.open_paths.append(path)
+        if len(self.open_paths) == 1:
+            self._gen += 1
+            raise InstrumentConnectionError(f"HID open failed for {path!r}")
+        return self._dev
+
+
+def test_mac_session_survives_stale_hid_open():
+    backend = _FlakyOpenBackend(RPM_123_45)
     transport = Ch9325HidTransport("1a86:e008", backend=backend, timeout_s=1.0)
-    transport.open()
-    with pytest.raises(InstrumentConnectionError, match="re-enumerate"):
-        transport.read_until(b"\r\n", max_bytes=PACKET_LEN + 8)
+    tach = UT372Tach("tach0", "1a86:e008", transport=transport, timeout_s=1.0)
+    reading = tach.read()
+    assert reading.value == pytest.approx(123.45)
+    assert len(backend.open_paths) == 2

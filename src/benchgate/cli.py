@@ -489,6 +489,16 @@ def cmd_lab_capture(args: argparse.Namespace) -> int:
         params["instrument"] = args.instrument
     if args.channel is not None:
         params["channel"] = args.channel
+    if getattr(args, "timebase", None) is not None:
+        params["timebase_s"] = args.timebase
+    if getattr(args, "vdiv", None) is not None:
+        params["channel_vdiv"] = args.vdiv
+    if getattr(args, "offset_v", None) is not None:
+        params["channel_offset_v"] = args.offset_v
+    if getattr(args, "trigger_edge", False):
+        params["scope_trigger_edge"] = True
+    if getattr(args, "trigger_level", None) is not None:
+        params["trigger_level_v"] = float(args.trigger_level)
     if args.component_ref:
         params["component_ref"] = args.component_ref
     if args.tags:
@@ -864,6 +874,37 @@ def cmd_lab_thermal_watch(args: argparse.Namespace) -> int:
     # A poll that never captured is a failure, not a clean run.
     if any(not r.get("ok") or r.get("severity") == "fail" for r in runs):
         return 1
+    return 0
+
+
+def cmd_lab_mic_capture(args: argparse.Namespace) -> int:
+    params: dict = {
+        "design_dir": args.design,
+        "duration_s": args.duration_s,
+        "role": args.role,
+    }
+    if args.instrument:
+        params["instrument"] = args.instrument
+    if args.sample_rate_hz is not None:
+        params["sample_rate_hz"] = args.sample_rate_hz
+    if args.component_ref:
+        params["component_ref"] = args.component_ref
+    if args.notes:
+        params["notes"] = args.notes
+    tags = _parse_tags(args.tags)
+    if tags:
+        params["tags"] = tags
+    result = dispatch("lab_mic_capture", params)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_lab_mic_analyze(args: argparse.Namespace) -> int:
+    params: dict = {"design_dir": args.design, "session_id": args.session}
+    if args.pcm_channel:
+        params["pcm_channel"] = args.pcm_channel
+    result = dispatch("lab_mic_analyze", params)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -1579,6 +1620,21 @@ def main(argv: list[str] | None = None) -> int:
     lc.add_argument("--role", default="scope")
     lc.add_argument("--instrument", default=None)
     lc.add_argument("--channel", type=int, default=None)
+    lc.add_argument("--timebase", type=float, default=None, help="Seconds per division (optional)")
+    lc.add_argument("--vdiv", type=float, default=None, help="Volts/div for the captured channel (e.g. 10 for VOUT @32V)")
+    lc.add_argument("--offset-v", type=float, default=None, dest="offset_v", help="Channel offset volts (default -15 with --vdiv)")
+    lc.add_argument(
+        "--trigger-edge",
+        action="store_true",
+        help="Rising-edge trigger on the captured channel (TRIG:EDGE POS)",
+    )
+    lc.add_argument(
+        "--trigger-level",
+        type=float,
+        default=None,
+        dest="trigger_level",
+        help="Trigger level in volts at scope input (default from lab.yaml or 8)",
+    )
     lc.add_argument("--component-ref", dest="component_ref", default=None)
     lc.add_argument("--tags", default=None, help="Comma-separated session tags (e.g. anomaly,baseline)")
     lc.add_argument("--out", default=None, help="Export captured waveform to CSV")
@@ -1843,6 +1899,26 @@ def main(argv: list[str] | None = None) -> int:
     lthw.add_argument("--homography-file", dest="homography_file", default=None)
     lthw.add_argument("--apply-calibration", dest="apply_calibration", action="store_true")
     lthw.set_defaults(func=cmd_lab_thermal_watch)
+
+    lmic = lab_sub.add_parser("mic", help="Microphone capture (role: mic; relative dBFS / spectrum)")
+    mic_sub = lmic.add_subparsers(dest="lab_mic_cmd", required=True)
+
+    lmicc = mic_sub.add_parser("capture", help="Record PCM + FFT → Session")
+    _add_design_arg(lmicc)
+    lmicc.add_argument("--role", default="mic")
+    lmicc.add_argument("--instrument", default=None)
+    lmicc.add_argument("--duration-s", dest="duration_s", type=float, default=2.0)
+    lmicc.add_argument("--sample-rate-hz", dest="sample_rate_hz", type=float, default=None)
+    lmicc.add_argument("--component-ref", dest="component_ref", default=None)
+    lmicc.add_argument("--tags", default=None)
+    lmicc.add_argument("--notes", default=None)
+    lmicc.set_defaults(func=cmd_lab_mic_capture)
+
+    lmica = mic_sub.add_parser("analyze", help="Re-run FFT metrics from stored mic_pcm")
+    _add_design_arg(lmica)
+    lmica.add_argument("--session", required=True, help="Session id")
+    lmica.add_argument("--pcm-channel", dest="pcm_channel", default="mic_pcm")
+    lmica.set_defaults(func=cmd_lab_mic_analyze)
 
     p_model = sub.add_parser("model", help="Local model providers (LTspice/… → ngspice subckt)")
     model_sub = p_model.add_subparsers(dest="model_cmd", required=True)
